@@ -184,6 +184,37 @@ const COUNTRIES = [
   ["AU","Australia"],["CA","Canada"],["DE","Germany"],["FR","France"],["JP","Japan"],
   ["SG","Singapore"],["ZA","South Africa"],["NG","Nigeria"],["BR","Brazil"]
 ];
+/* Country publisher feeds (verified live 29 Dec 2026): if the Google News
+   country edition cannot load, these newsrooms' own top feeds fill the view. */
+const COUNTRY_FEEDS = {
+  IN:[["The Hindu","https://www.thehindu.com/news/national/feeder/default.rss"],["BBC News","https://feeds.bbci.co.uk/news/world/asia/india/rss.xml"],["The Indian Express","https://indianexpress.com/section/india/feed/"]],
+  US:[["ABC News","https://abcnews.go.com/abcnews/topstories"],["NPR","https://feeds.npr.org/1001/rss.xml"]],
+  GB:[["BBC News","https://feeds.bbci.co.uk/news/uk/rss.xml"],["The Guardian","https://www.theguardian.com/uk/rss"]],
+  PK:[["Dawn","https://www.dawn.com/feeds/home"]],
+  BD:[["The Daily Star","https://www.thedailystar.net/frontpage/rss.xml"]],
+  NP:[["OnlineKhabar","https://english.onlinekhabar.com/feed"],["Nepali Times","https://nepalitimes.com/feed"]],
+  LK:[["Ada Derana","https://www.adaderana.lk/rss.php"]],
+  AE:[["The National","https://www.thenationalnews.com/arc/outboundfeeds/rss/?outputType=xml"]],
+  SA:[["Arab News","https://www.arabnews.com/rss.xml"]],
+  AU:[["ABC News Australia","https://www.abc.net.au/news/feed/51120/rss.xml"]],
+  CA:[["CBC News","https://www.cbc.ca/webfeed/rss/rss-topstories"]],
+  DE:[["DW News","https://rss.dw.com/rdf/rss-en-all"]],
+  FR:[["France 24","https://www.france24.com/en/rss"]],
+  JP:[["The Japan Times","https://www.japantimes.co.jp/feed/"]],
+  SG:[["CNA","https://www.channelnewsasia.com/api/v1/rss-outbound-feed?_format=xml&category=10416"]],
+  ZA:[["IOL","https://www.iol.co.za/rss"]],
+  NG:[["Premium Times","https://www.premiumtimesng.com/feed"]],
+  BR:[["The Rio Times","https://www.riotimesonline.com/feed/"]]
+};
+const COUNTRY_KEYWORDS = {
+  IN:["india","indian","delhi","mumbai","modi"], US:["united states","u.s.","america","american","washington","trump"],
+  GB:["united kingdom","britain","british","london","england"], PK:["pakistan","pakistani","islamabad"],
+  BD:["bangladesh","dhaka"], NP:["nepal","kathmandu"], LK:["sri lanka","colombo"],
+  AE:["uae","dubai","abu dhabi","emirates"], SA:["saudi","riyadh"], AU:["australia","australian","sydney"],
+  CA:["canada","canadian","ottawa","toronto"], DE:["germany","german","berlin"], FR:["france","french","paris"],
+  JP:["japan","japanese","tokyo"], SG:["singapore"], ZA:["south africa","johannesburg","cape town"],
+  NG:["nigeria","nigerian","lagos","abuja"], BR:["brazil","brazilian","rio de janeiro","sao paulo"]
+};
 const DAY = 24*60*60*1000;
 let state = {cat:"World", country:"", query:"", stories:[], loadedCats:{}, countryStories:null, loading:false};
 
@@ -214,8 +245,14 @@ function fetchT(url, ms){
 async function fetchFeed(feed, cat){
   const routes = [
     async () => {
-      let r = await fetchT("https://api.rss2json.com/v1/api.json?rss_url=" + encodeURIComponent(feed.url));
-      if (r.status === 429){ await sleep(2500); r = await fetchT("https://api.rss2json.com/v1/api.json?rss_url=" + encodeURIComponent(feed.url)); }
+      const r2j = "https://api.rss2json.com/v1/api.json?count=25&rss_url=" + encodeURIComponent(feed.url);
+      let r = await fetchT(r2j);
+      /* rss2json free tier rate-limits bursts (HTTP 429) — back off and retry,
+         this was why country views failed after World had used the quota. */
+      for (const wait of [3500, 7000]){
+        if (r.status !== 429) break;
+        await sleep(wait); r = await fetchT(r2j);
+      }
       if(!r.ok) throw new Error("rss2json " + r.status);
       const d = await r.json();
       if(d.status !== "ok" || !Array.isArray(d.items)) throw new Error("rss2json bad");
@@ -292,17 +329,58 @@ async function loadCategory(cat, force){
   return stories;
 }
 
-async function loadCountry(code){
+async function loadCountry(code, force){
   const name = (COUNTRIES.find(c => c[0] === code) || ["", code])[1];
-  const feed = { src: "Google News · " + name, country: name,
+  const cacheKey = "wn24:country:" + code;
+  if (!force){
+    try {
+      const c = JSON.parse(localStorage.getItem(cacheKey) || "null");
+      if (c && Date.now() - c.at < 12*60*1000){ state.countryNote = c.note || ""; return cleanStories(c.items); }
+    } catch(e){}
+  }
+  state.countryNote = "";
+  /* 1) Google News country edition (top stories for that country). */
+  const gnFeed = { src: "Google News · " + name, country: name,
     url: "https://news.google.com/rss?hl=en-" + code + "&gl=" + code + "&ceid=" + code + ":en" };
-  const items = await fetchFeed(feed, "Top in " + name);
-  return cleanStories(items.map(s => {
+  let items = (await fetchFeed(gnFeed, "Top in " + name)).map(s => {
     const parts = s.title.split(" - ");
     if (parts.length > 1){ s.src = parts.pop().trim(); s.title = parts.join(" - ").trim(); }
     s.desc = "";
     return s;
-  }));
+  });
+  let stories = cleanStories(items.slice());
+  /* 2) The country's own publishers, if Google News gave too little. */
+  if (stories.length < 8){
+    for (const [src, url] of (COUNTRY_FEEDS[code] || [])){
+      items = items.concat(await fetchFeed({src, country:name, url}, "Top in " + name));
+      stories = cleanStories(items.slice());
+      if (stories.length >= 12) break;
+      await sleep(700);
+    }
+  }
+  /* 3) Last resort, honestly labelled: already-loaded stories mentioning
+        this country. Real headlines with real source + time, never invented. */
+  if (stories.length < 5){
+    if (!Object.keys(state.loadedCats).length) await loadCategory("World", false);
+    const kws = COUNTRY_KEYWORDS[code] || [name.toLowerCase()];
+    let pool = Object.values(state.loadedCats).flat();
+    const findMentions = () => pool.filter(s => {
+      const hay = (s.title + " " + s.desc).toLowerCase();
+      return kws.some(k => hay.includes(k));
+    }).map(s => ({...s, cat: "Mentioning " + name}));
+    let mentions = findMentions();
+    if (mentions.length < 5 && !state.loadedCats.India){
+      await loadCategory("India", false);
+      pool = Object.values(state.loadedCats).flat();
+      mentions = findMentions();
+    }
+    if (mentions.length){
+      stories = cleanStories(stories.concat(mentions));
+      state.countryNote = " Some stories below mention " + name + " and are labelled as such.";
+    }
+  }
+  try { localStorage.setItem(cacheKey, JSON.stringify({at: Date.now(), items: stories, note: state.countryNote})); } catch(e){}
+  return stories;
 }
 
 function metaHtml(s){
@@ -354,7 +432,7 @@ function render(){
   $("gridTitle").textContent = state.country
     ? "Top Stories — " + (COUNTRIES.find(c => c[0] === state.country) || [])[1]
     : "Latest " + state.cat + " News";
-  $("gridSub").textContent = list.length + " stories from the last 24 hours · newest first · tap a headline to read it on the publisher's website.";
+  $("gridSub").textContent = list.length + " stories from the last 24 hours · newest first · tap a headline to read it on the publisher's website." + (state.country ? (state.countryNote || "") : "");
   $("grid").innerHTML = gridList.map(cardHtml).join("");
   gridSec.hidden = !gridList.length;
   $("countLine").textContent = list.length + " stories · last 24 hours";
@@ -367,7 +445,7 @@ async function refreshAll(force){
   $("status").hidden = false;
   $("status").innerHTML = '<div class="spinner"></div><div>Loading the last 24 hours of news…</div>';
   try {
-    if (state.country) state.countryStories = await loadCountry(state.country);
+    if (state.country) state.countryStories = await loadCountry(state.country, force);
     else await loadCategory(state.cat, force);
   } catch(e){ /* honest empty state in render */ }
   state.loading = false;
