@@ -1,0 +1,37 @@
+name: Update news.json
+
+# Refreshes headlines server-side every 30 minutes so the page loads fast
+# from same-origin news.json instead of slow browser-side RSS proxies.
+on:
+  schedule:
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-news
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch latest headlines
+        run: python3 tools/fetch_news.py
+      - name: Commit news.json if changed
+        run: |
+          if git diff --quiet -- news.json; then
+            echo "news.json unchanged, nothing to commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add news.json
+          git commit -m "Update news.json headlines"
+          git push
