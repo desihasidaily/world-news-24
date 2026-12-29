@@ -117,8 +117,9 @@ footer a{display:block;margin:6px 0}
 <section>
 <h2 class="sec">How This Newspaper Works</h2>
 <p class="secsub" style="font-size:14.5px;line-height:1.65;max-width:820px">
-Every time you open this page, it collects the newest headlines directly from public news feeds of trusted
-newsrooms such as BBC, Al Jazeera, The Guardian, DW, NPR, The Hindu and The Indian Express. Only stories
+Headlines are collected every 30 minutes from public news feeds of trusted
+newsrooms such as BBC, Al Jazeera, The Guardian, DW, NPR, The Hindu and The Indian Express,
+so the page opens fast in every country. The update time is shown at the top. Only stories
 published in the last 24 hours are shown, newest first, with the source name and time on every story.
 We never copy full articles — tapping a headline opens the original story on the publisher's own website.
 Pick your country to see its top stories, use search to find a topic, and choose your language from the
@@ -216,7 +217,8 @@ const COUNTRY_KEYWORDS = {
   NG:["nigeria","nigerian","lagos","abuja"], BR:["brazil","brazilian","rio de janeiro","sao paulo"]
 };
 const DAY = 24*60*60*1000;
-let state = {cat:"World", country:"", query:"", stories:[], loadedCats:{}, countryStories:null, loading:false};
+let state = {cat:"World", country:"", query:"", stories:[], loadedCats:{}, countryStories:null, loading:false,
+  json:null, jsonAt:0, jsonCountries:{}, usingJson:false};
 
 const $ = id => document.getElementById(id);
 const esc = s => String(s||"").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -307,7 +309,48 @@ function cleanStories(items){
   return out;
 }
 
+/* ---------- Fast path: same-origin news.json, refreshed every 30 minutes
+   by GitHub Actions (tools/fetch_news.py). Falls back to live RSS below
+   when news.json is missing, stale (>2 hours) or fails to load. ---------- */
+function jsonStories(arr, catLabel){
+  return cleanStories((arr || []).map(s => ({
+    title: s.title, link: s.link, time: Date.parse(s.published || ""),
+    desc: s.summary || "", img: s.image || "", src: s.source || "",
+    country: s.country || "", cat: catLabel
+  })));
+}
+async function ensureJson(force){
+  if (state.json && !force) return true;
+  try {
+    const r = await fetchT("news.json" + (force ? "?t=" + Date.now() : ""), 8000);
+    if (!r.ok) throw new Error("news.json " + r.status);
+    const d = await r.json();
+    const at = Date.parse(d.generatedAt || "");
+    if (!at || Date.now() - at > 2*60*60*1000) throw new Error("news.json stale");
+    state.json = d; state.jsonAt = at;
+    state.loadedCats = {
+      World: jsonStories(d.world, "World"),
+      India: jsonStories(d.india, "India")
+    };
+    for (const [key, arr] of Object.entries(d.categories || {})){
+      const label = key.charAt(0).toUpperCase() + key.slice(1);
+      state.loadedCats[label] = jsonStories(arr, label);
+    }
+    state.jsonCountries = {};
+    for (const [code, arr] of Object.entries(d.countries || {})){
+      const name = (COUNTRIES.find(c => c[0] === code) || ["", code])[1];
+      state.jsonCountries[code] = jsonStories(arr, "Top in " + name);
+    }
+    return true;
+  } catch(e){
+    if (state.json){ state.loadedCats = {}; state.jsonCountries = {}; }
+    state.json = null; state.jsonAt = 0;
+    return false;
+  }
+}
+
 async function loadCategory(cat, force){
+  if (state.usingJson && state.loadedCats[cat] && state.loadedCats[cat].length) return state.loadedCats[cat];
   if (!force && state.loadedCats[cat]) return state.loadedCats[cat];
   const cacheKey = "wn24:" + cat;
   if (!force){
@@ -331,6 +374,10 @@ async function loadCategory(cat, force){
 
 async function loadCountry(code, force){
   const name = (COUNTRIES.find(c => c[0] === code) || ["", code])[1];
+  if (state.usingJson && state.jsonCountries[code] && state.jsonCountries[code].length){
+    state.countryNote = "";
+    return state.jsonCountries[code];
+  }
   const cacheKey = "wn24:country:" + code;
   if (!force){
     try {
@@ -436,7 +483,9 @@ function render(){
   $("grid").innerHTML = gridList.map(cardHtml).join("");
   gridSec.hidden = !gridList.length;
   $("countLine").textContent = list.length + " stories · last 24 hours";
-  $("updatedLine").textContent = "Updated " + new Date().toLocaleTimeString([], {hour:"numeric", minute:"2-digit"});
+  $("updatedLine").textContent = state.usingJson && state.jsonAt
+    ? "Updated " + timeAgo(state.jsonAt)
+    : "Updated " + new Date().toLocaleTimeString([], {hour:"numeric", minute:"2-digit"});
 }
 
 async function refreshAll(force){
@@ -445,8 +494,17 @@ async function refreshAll(force){
   $("status").hidden = false;
   $("status").innerHTML = '<div class="spinner"></div><div>Loading the last 24 hours of news…</div>';
   try {
+    state.usingJson = await ensureJson(force);
     if (state.country) state.countryStories = await loadCountry(state.country, force);
     else await loadCategory(state.cat, force);
+    /* Fresh news.json but an empty section: try the live feeds for it. */
+    const got = state.country ? (state.countryStories || []).length
+                              : (state.loadedCats[state.cat] || []).length;
+    if (state.usingJson && !got){
+      state.usingJson = false;
+      if (state.country) state.countryStories = await loadCountry(state.country, true);
+      else await loadCategory(state.cat, true);
+    }
   } catch(e){ /* honest empty state in render */ }
   state.loading = false;
   render();
